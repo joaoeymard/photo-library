@@ -122,3 +122,11 @@ Os testes usam somente imagens sintéticas temporárias. O teste de integração
 - Sugestões rejeitadas podem reaparecer ao recalcular. O painel mostra miniaturas e prévias ampliadas (até 2560 px).
 - O scan usa mtime/tamanho e mtime do sidecar para detectar mudanças; uma alteração externa que preserve os mesmos atributos pode exigir novo índice. Desempenho depende do tamanho do acervo; ainda não há benchmark de dezenas de milhares de fotos.
 - Gravação incorporada via ExifTool requer validação por formato na máquina de destino; os testes locais deste ambiente validaram sidecar, não ExifTool.
+
+## Contribuições
+
+Quer ajudar a evoluir o projeto? Consulte o [guia de contribuição](CONTRIBUTING.md), as [issues](https://github.com/joaoeymard/photo-library/issues) e o [roadmap](docs/ROADMAP.md).
+
+## Licença
+
+Distribuído sob a [licença MIT](LICENSE).
