@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from io import BytesIO
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
@@ -35,8 +36,9 @@ def fingerprint(image):
 def similarity(a, b):
     return 100 * (1 - (int(a, 16) ^ int(b, 16)).bit_count() / BITS)
 
-def inspect(path, cache_dir):
+def inspect(path, cache_dir, *, defer_thumbnail=False):
     digest = sha256(path)
+    thumbnail_data = None
     with Image.open(path) as raw:
         date = raw.getexif().get(36867) or raw.getexif().get(306)
         image = ImageOps.exif_transpose(raw).convert("RGB")
@@ -48,7 +50,15 @@ def inspect(path, cache_dir):
         brightness = float(gray.mean())
         thumb = cache_dir / (digest + ".jpg")
         if not thumb.exists():
-            image.thumbnail((720, 720))
-            image.save(thumb, quality=84, optimize=True)
-    return dict(sha=digest, phash=phash, width=w, height=h, captured=str(date or ""), sharpness=round(sharpness, 2),
-                brightness=round(brightness, 2), thumb=thumb.name)
+            image.thumbnail((100, 100), Image.Resampling.LANCZOS)
+            if defer_thumbnail:
+                buffer = BytesIO()
+                image.save(buffer, format="JPEG", quality=84, optimize=True)
+                thumbnail_data = buffer.getvalue()
+            else:
+                image.save(thumb, quality=84, optimize=True)
+    result = dict(sha=digest, phash=phash, width=w, height=h, captured=str(date or ""), sharpness=round(sharpness, 2),
+                  brightness=round(brightness, 2), thumb=thumb.name)
+    if defer_thumbnail:
+        result["thumbnail_data"] = thumbnail_data
+    return result

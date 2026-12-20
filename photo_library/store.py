@@ -4,10 +4,12 @@ import json
 import os
 import shutil
 import sqlite3
+import tempfile
 import time
 import uuid
-from collections import defaultdict
-from contextlib import contextmanager
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from . import imaging, metadata
@@ -96,62 +98,132 @@ class Library:
             c.execute("INSERT OR IGNORE INTO libraries(path) VALUES(?)",(str(root),))
             return c.execute("SELECT id FROM libraries WHERE path=?",(str(root),)).fetchone()[0]
 
-    def scan(self,path,progress=None):
-        lid = self.register(path)
+    def scan(self,path,progress=None,*,folders=None,discovery=None):
         root = Path(path).expanduser().resolve()
+        selected = None
+        if folders is not None:
+            if not folders or any(not folder for folder in folders):
+                raise ValueError("Selecione ao menos uma pasta e preencha todos os caminhos")
+            selected = set()
+            for folder in folders:
+                candidate = root / folder
+                resolved = candidate.resolve()
+                if (not resolved.is_relative_to(root) or resolved.is_relative_to(self.data)
+                        or candidate.is_symlink()):
+                    raise ValueError(f"Pasta fora do escopo da biblioteca: {candidate}")
+                selected.add(resolved)
+        lid = self.register(path)
         changed = skipped = 0
         errors = []
         seen = set()
         walk_errors = []
         files = []
-        for directory, dirs, names in os.walk(root, followlinks=False, onerror=lambda e:walk_errors.append(str(e))):
-            dirs[:] = [d for d in dirs if not (Path(directory)/d).is_symlink() and not (Path(directory)/d).resolve().is_relative_to(self.data)]
-            files.extend(Path(directory)/n for n in names if Path(n).suffix.lower() in imaging.EXTENSIONS and not n.startswith(".photo-library-"))
-        for i,p in enumerate(files):
-            if progress:
-                progress(i,len(files),str(p.name))
-            try:
-                if p.is_symlink() or not p.resolve().is_relative_to(root):
-                    continue
-                seen.add(str(p))
-                with self.connect() as c:
-                    old = c.execute("SELECT * FROM photos WHERE path=?",(str(p),)).fetchone()
-                if old and old["status"] == "quarantined":
-                    raise ValueError("Caminho reservado por item em quarentena")
-                st = p.stat()
-                xmp = metadata.sidecar(p)
-                side_mtime = xmp.stat().st_mtime_ns if xmp.exists() else 0
-                if old and old["status"]=="active" and (old["mtime"],old["size"],old["side_mtime"]) == (st.st_mtime_ns,st.st_size,side_mtime) and (self.cache / old["thumb"]).exists():
-                    skipped += 1
-                    continue
-                info = imaging.inspect(p,self.cache)
-                tags,storage = metadata.read_tags(p)
-                if p.stat().st_mtime_ns != st.st_mtime_ns:
+        visited = 0
+        if selected is None:
+            for directory, dirs, names in os.walk(root, followlinks=False, onerror=lambda e:walk_errors.append(str(e))):
+                dirs[:] = [d for d in dirs if not (Path(directory)/d).is_symlink() and not (Path(directory)/d).resolve().is_relative_to(self.data)]
+                files.extend(Path(directory)/n for n in names if Path(n).suffix.lower() in imaging.EXTENSIONS and not n.startswith(".photo-library-"))
+                if discovery:
+                    visited += 1
+                    discovery(str(Path(directory).relative_to(root)), visited, len(files))
+        else:
+            for folder in sorted(selected):
+                try:
+                    with os.scandir(folder) as entries:
+                        files.extend(
+                            Path(entry.path) for entry in entries
+                            if not entry.name.startswith(("._", ".photo-library-"))
+                            and Path(entry.name).suffix.lower() in imaging.EXTENSIONS
+                            and entry.is_file(follow_symlinks=False)
+                        )
+                except OSError as error:
+                    walk_errors.append(str(error))
+                else:
+                    if discovery:
+                        visited += 1
+                        discovery(str(folder.relative_to(root)), visited, len(files))
+        def inspect_file(path, defer_thumbnail):
+            info = imaging.inspect(path, self.cache, defer_thumbnail=defer_thumbnail)
+            tags, storage = metadata.read_tags(path)
+            return info, tags, storage
+
+        def store_file(p, st, xmp, side_mtime, inspection):
+            nonlocal changed
+            info, tags, storage = inspection
+            destination = self.cache / info["thumb"]
+            data = info.get("thumbnail_data")
+            if data is not None and not destination.exists():
+                with tempfile.NamedTemporaryFile(dir=self.cache, delete=False) as temp:
+                    temporary = Path(temp.name)
+                    try:
+                        temp.write(data)
+                        temp.close()
+                        temporary.chmod(0o644)
+                        temporary.replace(destination)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+            vals = [lid,str(p),info["sha"],info["phash"],st.st_size,st.st_mtime_ns,side_mtime,
+                    info["width"],info["height"],info["captured"],info["sharpness"],info["brightness"],info["thumb"],storage]
+            with self.connect(True) as c:
+                latest=p.stat()
+                latest_side=xmp.stat().st_mtime_ns if xmp.exists() else 0
+                if (latest.st_mtime_ns,latest.st_size,latest_side)!=(st.st_mtime_ns,st.st_size,side_mtime):
                     raise ValueError("Arquivo mudou durante indexação; reexecute")
-                vals = [lid,str(p),info["sha"],info["phash"],st.st_size,st.st_mtime_ns,side_mtime,
-                        info["width"],info["height"],info["captured"],info["sharpness"],info["brightness"],info["thumb"],storage]
-                with self.connect(True) as c:
-                    latest=p.stat()
-                    latest_side=xmp.stat().st_mtime_ns if xmp.exists() else 0
-                    if (latest.st_mtime_ns,latest.st_size,latest_side)!=(st.st_mtime_ns,st.st_size,side_mtime):
-                        raise ValueError("Arquivo mudou durante indexação; reexecute")
-                    current=c.execute("SELECT status FROM photos WHERE path=?",(str(p),)).fetchone()
-                    if current and current["status"]=="quarantined":
-                        raise ValueError("Foto em quarentena")
-                    c.execute("""INSERT INTO photos(library_id,path,sha,phash,size,mtime,side_mtime,width,height,captured,sharpness,brightness,thumb,storage)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET
-                     sha=excluded.sha,phash=excluded.phash,size=excluded.size,mtime=excluded.mtime,side_mtime=excluded.side_mtime,
-                     width=excluded.width,height=excluded.height,captured=excluded.captured,sharpness=excluded.sharpness,
-                     brightness=excluded.brightness,thumb=excluded.thumb,storage=excluded.storage,status='active'""",vals)
-                    pid = c.execute("SELECT id FROM photos WHERE path=?",(str(p),)).fetchone()[0]
-                    self.associate(c,pid,tags)
-                changed += 1
+                current=c.execute("SELECT status FROM photos WHERE path=?",(str(p),)).fetchone()
+                if current and current["status"]=="quarantined":
+                    raise ValueError("Foto em quarentena")
+                c.execute("""INSERT INTO photos(library_id,path,sha,phash,size,mtime,side_mtime,width,height,captured,sharpness,brightness,thumb,storage)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET
+                 sha=excluded.sha,phash=excluded.phash,size=excluded.size,mtime=excluded.mtime,side_mtime=excluded.side_mtime,
+                 width=excluded.width,height=excluded.height,captured=excluded.captured,sharpness=excluded.sharpness,
+                 brightness=excluded.brightness,thumb=excluded.thumb,storage=excluded.storage,status='active'""",vals)
+                pid = c.execute("SELECT id FROM photos WHERE path=?",(str(p),)).fetchone()[0]
+                self.associate(c,pid,tags)
+            changed += 1
+
+        def store_pending(entry):
+            p, st, xmp, side_mtime, inspection = entry
+            try:
+                store_file(p, st, xmp, side_mtime, inspection.result())
             except Exception as e:
                 errors.append({"file":str(p),"error":str(e)})
+
+        workers = 6
+        pending = deque()
+        reader = ThreadPoolExecutor(max_workers=workers) if selected is not None else nullcontext()
+        with reader as executor:
+            for i,p in enumerate(files):
+                if progress:
+                    progress(i,len(files),str(p.name))
+                try:
+                    if p.is_symlink() or not p.resolve().is_relative_to(root):
+                        continue
+                    seen.add(str(p))
+                    with self.connect() as c:
+                        old = c.execute("SELECT * FROM photos WHERE path=?",(str(p),)).fetchone()
+                    if old and old["status"] == "quarantined":
+                        raise ValueError("Caminho reservado por item em quarentena")
+                    st = p.stat()
+                    xmp = metadata.sidecar(p)
+                    side_mtime = xmp.stat().st_mtime_ns if xmp.exists() else 0
+                    if old and old["status"]=="active" and (old["mtime"],old["size"],old["side_mtime"]) == (st.st_mtime_ns,st.st_size,side_mtime) and (self.cache / old["thumb"]).exists():
+                        skipped += 1
+                        continue
+                    if executor is None:
+                        store_file(p, st, xmp, side_mtime, inspect_file(p, False))
+                    else:
+                        pending.append((p, st, xmp, side_mtime, executor.submit(inspect_file, p, True)))
+                        if len(pending) >= workers * 2:
+                            store_pending(pending.popleft())
+                except Exception as e:
+                    errors.append({"file":str(p),"error":str(e)})
+            while pending:
+                store_pending(pending.popleft())
         with self.connect(True) as c:
             if not walk_errors:
                 for row in c.execute("SELECT id,path FROM photos WHERE library_id=? AND status='active'",(lid,)).fetchall():
-                    if row["path"] not in seen and not Path(row["path"]).exists():
+                    original = Path(row["path"])
+                    if (selected is None or original.parent in selected) and row["path"] not in seen and not original.exists():
                         c.execute("UPDATE photos SET status='missing' WHERE id=?",(row["id"],))
             report = {"library":str(root),"indexed":changed,"unchanged":skipped,"errors":errors,"walk_errors":walk_errors}
             self.log(c,"scan",report)
@@ -270,9 +342,18 @@ class Library:
             self.log(c,"tag.rename" if new else "tag.delete",{"old":name,"new":new,"count":count})
         return {"changed":count}
 
-    def history(self):
+    def history(self, *, summary=False):
         with self.connect() as c:
+            if summary:
+                return [dict(row) for row in c.execute(
+                    "SELECT id, at, action FROM history ORDER BY id DESC LIMIT 200"
+                )]
             return [dict(r) | {"details":json.loads(r["details"])} for r in c.execute("SELECT * FROM history ORDER BY id DESC LIMIT 200")]
+
+    def history_record(self, entry_id):
+        with self.connect() as c:
+            row = c.execute("SELECT details FROM history WHERE id=?", (entry_id,)).fetchone()
+            return row["details"] if row is not None else None
 
     def duplicates(self,threshold=98,limit=100):
         if not 90<=threshold<=100 or not 1<=limit<=500:

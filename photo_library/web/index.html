@@ -1,27 +1,18 @@
 <!doctype html>
 <html lang="pt-BR">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Photo Library</title><link rel="stylesheet" href="/static/style.css">
-<script defer src="/static/app.js"></script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Photo Library</title>
 </head>
 <body>
-<div class="layout">
-<aside><div class="brand"><span class="logo">PL</span><div>Photo Library<small>Seu acervo, suas fotos.</small></div></div>
-<nav id="nav">
-<button data-view="gallery" class="active">▦ <span>Galeria</span></button>
-<button data-view="albums">▤ <span>Álbuns</span></button>
-<button data-view="tags"># <span>Tags</span></button>
-<button data-view="duplicates">◫ <span>Semelhantes</span></button>
-<button data-view="suggestions">✦ <span>Sugestões</span></button>
-<div class="nav-divider"></div>
-<button data-view="libraries">▱ <span>Bibliotecas</span></button>
-<button data-view="quarantine">♧ <span>Quarentena</span></button>
-<button data-view="history">◷ <span>Histórico</span></button>
-</nav><div class="local"><span class="dot"></span> Biblioteca local <small>Arquivos privados</small></div></aside>
-<main><header><div><p id="breadcrumb">ACERVO / GALERIA</p><h1 id="title">Galeria</h1></div><button id="refresh" class="secondary">↻ Atualizar</button></header>
-<div id="notice" role="status" aria-live="polite" hidden></div>
-<section id="stats" class="stats"></section>
-<section id="content" aria-live="polite"></section></main></div>
-<dialog id="detail"><div id="detail-body"></div><button id="close-detail" class="secondary">Fechar</button></dialog>
-</body></html>
+  <main>
+    <h1>Photo Library</h1>
+    <p>Compile o painel a partir da raiz do projeto e reinicie o processo de <code>photo serve</code>.</p>
+    <pre>npm --prefix frontend ci
+npm --prefix frontend run build
+photo serve</pre>
+    <p>O Docker Compose compila o painel durante a construção da imagem.</p>
+  </main>
+</body>
+</html>

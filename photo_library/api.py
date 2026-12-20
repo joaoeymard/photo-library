@@ -1,5 +1,9 @@
 from __future__ import annotations
+from base64 import b64encode
+from hashlib import sha256
+import json
 from pathlib import Path
+import re
 from threading import Lock, Thread
 from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request, Query
@@ -9,6 +13,24 @@ from pydantic import BaseModel, Field
 from .store import Library
 
 WEB=Path(__file__).resolve().parent/"web"
+CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+       "frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+
+
+def frontend_export():
+    for directory in (WEB.parent / "frontend_export", WEB.parent.parent / "frontend" / "out"):
+        if (directory / "index.html").is_file() and (directory / "_next").is_dir():
+            return directory
+    return None
+
+
+def frontend_policy(index: bytes):
+    # Next's static export embeds its bootstrap data in inline script tags.
+    # Allow only the exact scripts produced by the build.
+    scripts = re.findall(rb"<script(?:\s[^>]*)?>(.*?)</script>", index, flags=re.DOTALL)
+    hashes = dict.fromkeys(b64encode(sha256(script).digest()).decode() for script in scripts if script)
+    sources = "".join(f" 'sha256-{digest}'" for digest in hashes)
+    return CSP.replace("script-src 'self'", "script-src 'self'" + sources)
 
 class Scan(BaseModel):
     path:str
@@ -29,6 +51,9 @@ class Suggestion(BaseModel):
 def create_app(library=None):
     lib=library or Library()
     app=FastAPI(title="Photo Library",docs_url=None,redoc_url=None)
+    frontend = frontend_export()
+    index_page = (frontend / "index.html").read_bytes() if frontend else None
+    index_policy = frontend_policy(index_page) if index_page is not None else CSP
     jobs={}
     lock=Lock()
 
@@ -44,7 +69,7 @@ def create_app(library=None):
         response=await call_next(request)
         response.headers["Cache-Control"]="no-store"
         response.headers["X-Content-Type-Options"]="nosniff"
-        response.headers["Content-Security-Policy"]="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
+        response.headers.setdefault("Content-Security-Policy", CSP)
         return response
 
     @app.exception_handler(ValueError)
@@ -62,13 +87,19 @@ def create_app(library=None):
             if any(j["status"]=="running" for j in jobs.values()):
                 raise HTTPException(409,"Já há uma indexação em execução")
             jid=uuid4().hex
-            jobs[jid]={"id":jid,"status":"running","done":0,"total":0,"current":"","path":body.path}
+            jobs[jid]={"id":jid,"status":"running","phase":"discovery","done":0,"total":0,
+                       "current":"","path":body.path,"folders_seen":0,"files_found":0,"recent_folders":[]}
+        def discovery(folder, folder_count, file_count):
+            with lock:
+                job = jobs[jid]
+                job.update(folders_seen=folder_count, files_found=file_count,
+                           recent_folders=[folder, *job["recent_folders"][:4]])
         def progress(done,total,current):
             with lock:
-                jobs[jid].update(done=done,total=total,current=current)
+                jobs[jid].update(phase="indexing",done=done,total=total,current=current)
         def run():
             try:
-                result=lib.scan(body.path,progress)
+                result=lib.scan(body.path,progress,discovery=discovery)
                 with lock: jobs[jid].update(status="done",result=result)
             except Exception as e:
                 with lock: jobs[jid].update(status="failed",error=str(e))
@@ -76,7 +107,7 @@ def create_app(library=None):
         return {"id":jid}
     @app.get("/api/jobs")
     def list_jobs():
-        with lock: return list(reversed(list(jobs.values())))[0:30]
+        with lock: return [job.copy() for job in list(jobs.values())[-30:][::-1]]
     @app.get("/api/photos")
     def photos(q:str="",tag:list[str]=Query(default=[]),status:str="active",untagged:bool=False,limit:int=Query(80,ge=1,le=500),offset:int=Query(0,ge=0)):
         return lib.photos(q,tag,status,untagged,limit,offset)
@@ -129,7 +160,22 @@ def create_app(library=None):
     @app.post("/api/photos/{pid}/restore")
     def restore(pid:int): return lib.restore(pid)
     @app.get("/api/history")
-    def history(): return lib.history()
+    def history(summary: bool = False):
+        return lib.history(summary=summary)
+
+    @app.get("/api/history/{entry_id}")
+    def history_details(entry_id: int, download: bool = False):
+        details = lib.history_record(entry_id)
+        if details is None:
+            raise HTTPException(404, "Registro indisponível")
+        if download:
+            return Response(details, media_type="application/json", headers={
+                "Content-Disposition": f'attachment; filename="historico-{entry_id}.json"'
+            })
+        limit = 12000
+        if len(details) <= limit:
+            details = json.dumps(json.loads(details), ensure_ascii=False, indent=2)
+        return {"preview": details[:limit], "truncated": len(details) > limit}
     @app.get("/api/suggestions")
     def suggestions(): return lib.suggestions()
     @app.post("/api/suggestions/context")
@@ -137,6 +183,12 @@ def create_app(library=None):
     @app.post("/api/suggestions/resolve")
     def resolve(body:Suggestion): return lib.resolve_suggestion(body.photo_id,body.name,body.source,body.accept)
     app.mount("/static",StaticFiles(directory=WEB),name="static")
+    if frontend:
+        app.mount("/_next", StaticFiles(directory=frontend / "_next"), name="frontend")
+
     @app.get("/")
-    def index(): return FileResponse(WEB/"index.html")
+    def index():
+        if index_page is None:
+            return FileResponse(WEB / "index.html")
+        return Response(index_page, media_type="text/html", headers={"Content-Security-Policy": index_policy})
     return app

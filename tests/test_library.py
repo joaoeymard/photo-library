@@ -1,5 +1,8 @@
 import tempfile
 import unittest
+from base64 import b64encode
+from hashlib import sha256
+import json
 from pathlib import Path
 from unittest.mock import patch
 from PIL import Image, ImageDraw
@@ -34,6 +37,46 @@ class LibraryTest(unittest.TestCase):
         result=self.lib.scan(self.root)
         self.assertEqual(result["errors"],[])
         return {p["name"]:p for p in self.lib.photos(limit=100)["items"]}
+
+    def test_static_frontend_keeps_scripts_and_api_local(self):
+        export = self.base / "frontend"
+        assets = export / "_next"
+        assets.mkdir(parents=True)
+        script = b"self.bootstrap = true"
+        index = b'<script src="/_next/app.js"></script><script>' + script + b"</script>"
+        (export / "index.html").write_bytes(index)
+        (assets / "app.js").write_text("console.log('app')", encoding="utf-8")
+
+        with patch("photo_library.api.frontend_export", return_value=export):
+            client = TestClient(create_app(self.lib))
+        response = client.get("/")
+        expected_hash = b64encode(sha256(script).digest()).decode()
+        self.assertEqual(response.content, index)
+        self.assertIn(f"'sha256-{expected_hash}'", response.headers["content-security-policy"])
+        self.assertNotIn("unsafe-inline", response.headers["content-security-policy"])
+        self.assertEqual(client.get("/_next/app.js").status_code, 200)
+        self.assertEqual(client.get("/api/stats").json()["photos"], 0)
+        self.assertEqual(client.get("/_next/app.js", headers={"Host": "external.test"}).status_code, 403)
+
+    def test_history_summary_and_details(self):
+        entry = {"id": 5, "action": "scan", "at": "2026-12-20", "details": {"large": "a" * 15000}}
+        summary_entry = {"id": 5, "action": "scan", "at": "2026-12-20"}
+        record = json.dumps(entry["details"])
+        with (
+            patch.object(self.lib, "history", side_effect=lambda *, summary=False: [summary_entry if summary else entry]),
+            patch.object(self.lib, "history_record", side_effect=lambda entry_id: record if entry_id == 5 else None),
+        ):
+            client = TestClient(create_app(self.lib))
+            self.assertEqual(client.get("/api/history").json(), [entry])
+            self.assertEqual(client.get("/api/history?summary=true").json(), [summary_entry])
+            details = client.get("/api/history/5").json()
+            self.assertTrue(details["truncated"])
+            self.assertEqual(len(details["preview"]), 12000)
+            download = client.get("/api/history/5?download=true")
+            self.assertEqual(download.json(), entry["details"])
+            self.assertIn("attachment", download.headers["content-disposition"])
+            self.assertEqual(client.get("/api/history/9").status_code, 404)
+
     def test_incremental(self):
         self.assertEqual(len(self.scan()),3)
         self.assertEqual(self.lib.scan(self.root)["unchanged"],3)

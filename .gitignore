@@ -5,6 +5,7 @@ __pycache__/
 build/
 dist/
 data/
+/photos/
 .env
 *.db
 *.sqlite*
@@ -20,3 +21,8 @@ data/
 *.dng
 *.zip
 .DS_Store
+/frontend/node_modules/
+/frontend/.next/
+/frontend/out/
+/frontend/next-env.d.ts
+/frontend/*.tsbuildinfo

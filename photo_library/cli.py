@@ -1,5 +1,6 @@
 from __future__ import annotations
 import argparse
+import csv
 import json
 import sys
 from pathlib import Path
@@ -9,6 +10,7 @@ def main():
     parser=argparse.ArgumentParser(prog="photo",description="Gerencie suas fotos localmente")
     sub=parser.add_subparsers(dest="cmd",required=True)
     scan=sub.add_parser("scan"); scan.add_argument("--path",required=True)
+    scan.add_argument("--folders-csv", type=Path, help="CSV com coluna pasta; indexa somente os arquivos diretos de cada pasta")
     sub.add_parser("stats"); sub.add_parser("libraries"); sub.add_parser("history")
     search=sub.add_parser("search"); search.add_argument("q",nargs="?",default="")
     search.add_argument("--tag",action="append",default=[]); search.add_argument("--untagged",action="store_true")
@@ -29,7 +31,9 @@ def main():
     sug=sub.add_parser("suggest");sug.add_argument("--visual",action="store_true");sug.add_argument("--label",action="append",default=[]);sug.add_argument("--checkpoint");sug.add_argument("--min-score",type=float,default=.30)
     sub.add_parser("suggestions")
     res=sub.add_parser("resolve");res.add_argument("id",type=int);res.add_argument("name");res.add_argument("source");res.add_argument("--accept",action="store_true");res.add_argument("--apply",action="store_true")
-    serve=sub.add_parser("serve");serve.add_argument("--port",type=int,default=8765)
+    serve = sub.add_parser("serve")
+    serve.add_argument("--host", default="127.0.0.1", help="Endereço de escuta do painel")
+    serve.add_argument("--port", type=int, default=8765)
     args=parser.parse_args()
     lib=Library()
     try:
@@ -37,9 +41,21 @@ def main():
         if cmd=="serve":
             import uvicorn
             from .api import create_app
-            uvicorn.run(create_app(lib),host="127.0.0.1",port=args.port)
+            uvicorn.run(create_app(lib), host=args.host, port=args.port)
             return
-        if cmd=="scan": value=lib.scan(args.path)
+        if cmd=="scan":
+            if args.folders_csv is None:
+                value=lib.scan(args.path)
+            else:
+                with args.folders_csv.open(encoding="utf-8-sig", newline="") as stream:
+                    reader = csv.DictReader(stream, delimiter=";")
+                    if "pasta" not in (reader.fieldnames or []):
+                        raise ValueError("O CSV deve conter a coluna pasta")
+                    folders = [row["pasta"] for row in reader]
+                def progress(done, total, _name):
+                    if done == total or done % 500 == 0:
+                        print(f"Processados {done}/{total} arquivos", file=sys.stderr, flush=True)
+                value = lib.scan(args.path, progress, folders=folders)
         elif cmd=="stats": value=lib.stats()
         elif cmd=="libraries": value=lib.libraries()
         elif cmd=="history": value=lib.history()

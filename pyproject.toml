@@ -18,5 +18,8 @@ test = ["httpx>=0.27,<1"]
 [project.scripts]
 photo = "photo_library.cli:main"
 
+[tool.setuptools.packages.find]
+include = ["photo_library"]
+
 [tool.setuptools.package-data]
 photo_library = ["web/*"]
